@@ -1,19 +1,16 @@
 # =====================================================================
-# CÁLCULO Y GRAFICACIÓN DE LA LEY DE GUTENBERG-RICHTER (G-R_Mc.py)
+# CÁLCULO Y GRAFICACIÓN DE LA LEY DE GUTENBERG-RICHTER (GR_Mc.py)
 # =====================================================================
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 
 
 # =====================================================================
-# 1. ESTIMACIÓN AUTOMÁTICA Y DINÁMICA DE Mc
+# 1. ESTIMACIÓN AUTOMÁTICA DE Mc (GFT y MAXC)
 # =====================================================================
-def estimar_mc_maxc(mags, bin_width=0.1, correction=0.2):
+def estimar_mc_maxc(mags, bin_width=0.1, correction=0.3):
     """
-    Estima Mc mediante el método de Máxima Curvatura (MAXC).
-    Se añade por defecto una corrección empírica (+0.2) estándar en sismología
-    (Woessner & Wiemer, 2005) para compensar el subestimo de MAXC.
+    Estima Mc mediante el método de Máxima Curvatura (MAXC) con corrección.
     """
     min_m = np.floor(mags.min() * 10) / 10
     max_m = np.ceil(mags.max() * 10) / 10
@@ -22,89 +19,97 @@ def estimar_mc_maxc(mags, bin_width=0.1, correction=0.2):
     counts, bin_edges = np.histogram(mags, bins=bins)
     bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
 
-    # Pico de frecuencia discreta (MAXC)
     idx_max = np.argmax(counts)
     mc_estimada = bin_centers[idx_max] + correction
+    return round(float(mc_estimada), 1)
 
-    return round(float(mc_estimada), 2)
 
-
-def estimar_mc_gft(mags, bin_width=0.1, threshold=0.90):
-    """Estima Mc mediante Goodness-of-Fit (GFT) evaluando sobre bins alineados."""
+def estimar_mc_gft(mags, bin_width=0.1, threshold=0.95):
+    """
+    Estima Mc mediante Goodness-of-Fit (Wiemer & Wyss, 2000).
+    Busca la menor magnitud a partir de la cual el modelo lineal G-R
+    explica al menos el 95% (threshold=0.95) de la distribución acumulada.
+    """
     min_m = np.floor(mags.min() * 10) / 10
     max_m = np.ceil(mags.max() * 10) / 10
     bins = np.arange(min_m - bin_width / 2.0, max_m + 1.5 * bin_width, bin_width)
 
     counts, bin_edges = np.histogram(mags, bins=bins)
-    bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    bin_centers = np.round(0.5 * (bin_edges[:-1] + bin_edges[1:]), 2)
 
-    candidate_indices = np.where(counts >= 20)[0]
-    best_mc = bin_centers[np.argmax(counts)]
+    # Empezar búsqueda desde el pico de frecuencia discreta (MAXC) hacia arriba
+    idx_start = np.argmax(counts)
+    best_mc = bin_centers[idx_start]
 
-    for idx in candidate_indices:
+    for idx in range(idx_start, len(bin_centers)):
         mc_cand = bin_centers[idx]
-        mags_sub = mags[mags >= mc_cand - bin_width / 2.0]
+        m_min = mc_cand - bin_width / 2.0
+        mags_sub = mags[mags >= m_min]
         n_total = len(mags_sub)
 
-        if n_total < 30:
-            continue
+        if n_total < 50:
+            break
 
+        # Ajuste Aki-Utsu sobre el umbral exacto m_min
         mean_mag = np.mean(mags_sub)
-        b_cand = np.log10(np.e) / (mean_mag - (mc_cand - bin_width / 2.0))
-        a_cand = np.log10(n_total) + b_cand * mc_cand
+        b_cand = np.log10(np.e) / (mean_mag - m_min)
+        a_cand = np.log10(n_total) + b_cand * m_min
 
+        # Evaluar bondad de ajuste en todos los bins >= mc_cand
         eval_m = bin_centers[bin_centers >= mc_cand]
-        obs_cum = np.array([np.sum(mags >= m - bin_width / 2.0) for m in eval_m])
-        syn_cum = 10 ** (a_cand - b_cand * eval_m)
+        obs_cum = np.array([np.sum(mags >= (m - bin_width / 2.0)) for m in eval_m])
+        syn_cum = 10 ** (a_cand - b_cand * (eval_m - bin_width / 2.0))
 
-        diff = np.sum(np.abs(obs_cum - syn_cum))
-        sum_obs = np.sum(obs_cum)
+        # Residual relativo L1 (Wiemer & Wyss, 2000)
+        residual = np.sum(np.abs(obs_cum - syn_cum)) / np.sum(obs_cum)
+        gft_value = 1.0 - residual
 
-        if sum_obs == 0:
-            continue
-
-        gft_value = 1.0 - (diff / sum_obs)
         if gft_value >= threshold:
             best_mc = mc_cand
             break
 
-    return round(float(best_mc), 2)
+    return round(float(best_mc), 1)
 
 
 # =====================================================================
 # 2. AJUSTE DE GUTENBERG-RICHTER (Aki-Utsu MLE)
 # =====================================================================
-def fit_gutenberg_richter(magnitudes, Mc=1.5, bin_width=0.1, metodo_mc="maxc"):
-    """Calcula 'a' y 'b' de Gutenberg-Richter: log10(N) = a - b*M."""
-    mags = np.asarray(magnitudes)
+def fit_gutenberg_richter(magnitudes, Mc=None, bin_width=0.1, metodo_mc="gft"):
+    """
+    Calcula 'a' y 'b' de Gutenberg-Richter: log10(N >= M) = a - b*M
+    alineado exactamente con los bordes de los bins acumulados.
+    """
+    mags = np.asarray(magnitudes, dtype=float)
     mags = mags[~np.isnan(mags)]
 
     if len(mags) == 0:
         raise ValueError("El catálogo no contiene datos de magnitud válidos.")
 
-    # 1. Determinar Mc (si no se especifica manualmente)
+    # 1. Determinar Mc automáticamente si no se fuerza
     if Mc is None:
         if str(metodo_mc).lower() == "gft":
-            Mc = estimar_mc_gft(mags, bin_width=bin_width)
+            Mc = estimar_mc_gft(mags, bin_width=bin_width, threshold=0.95)
         else:
-            Mc = estimar_mc_maxc(mags, bin_width=bin_width, correction=0.2)
+            Mc = estimar_mc_maxc(mags, bin_width=bin_width, correction=0.3)
 
-    # 2. Filtrado inclusivo a partir del umbral Mc
-    mags_complete = mags[mags >= Mc - bin_width / 2.0]
+    # 2. Umbral inferior real del bin correspondiente a Mc
+    m_min = Mc - bin_width / 2.0
+    mags_complete = mags[mags >= m_min]
     N_total = len(mags_complete)
 
-    if N_total < 5:
-        print(f"[Aviso] Muy pocos eventos ({N_total}) por encima de Mc = {Mc:.2f}.")
-        return np.nan, np.nan, Mc, np.nan, np.nan
+    if N_total < 10:
+        print(f"[Aviso] Muy pocos eventos ({N_total}) por encima de Mc = {Mc:.1f}.")
+        return np.nan, np.nan, Mc, np.nan, np.nan, N_total
 
     # 3. Estimador de Máxima Verosimilitud (Aki-Utsu)
     mean_mag = np.mean(mags_complete)
-    b_val = np.log10(np.e) / (mean_mag - (Mc - bin_width / 2.0))
-    b_std = b_val / np.sqrt(N_total)
+    b_val = np.log10(np.e) / (mean_mag - m_min)
+    # Error estándar de Shi & Bolt (1982)
+    b_std = 2.30 * (b_val ** 2) * np.sqrt(np.sum((mags_complete - mean_mag) ** 2) / (N_total * (N_total - 1)))
 
-    # 4. Parámetro a-value
-    a_val = np.log10(N_total) + b_val * Mc
-    a_std = np.sqrt(((np.log10(np.e)) ** 2 / N_total) + (Mc * b_std) ** 2)
+    # 4. Parámetro 'a' consistente con N(>= m_min) = 10^(a - b * m_min)
+    a_val = np.log10(N_total) + b_val * m_min
+    a_std = np.sqrt(((np.log10(np.e)) ** 2 / N_total) + (m_min * b_std) ** 2)
 
     return a_val, b_val, Mc, a_std, b_std, N_total
 
@@ -114,36 +119,38 @@ def fit_gutenberg_richter(magnitudes, Mc=1.5, bin_width=0.1, metodo_mc="maxc"):
 # =====================================================================
 def graficar_gutenberg_richter(
     magnitudes,
-    Mc=1.5,
+    Mc=None,
     bin_width=0.1,
-    metodo_mc="maxc",
-    output_fig="figura_gutenberg_richter_mc1.5.png",
+    metodo_mc="gft",
+    output_fig="figura_gutenberg_richter.png",
 ):
-    """Genera la gráfica de Gutenberg-Richter con Mc = 1.5 de forma correcta."""
-    mags = np.asarray(magnitudes)
+    """Genera la gráfica de Gutenberg-Richter con Mc calculada y ajuste alineado."""
+    mags = np.asarray(magnitudes, dtype=float)
     mags = mags[~np.isnan(mags)]
 
     a_val, b_val, Mc, a_std, b_std, N_total = fit_gutenberg_richter(
         mags, Mc=Mc, bin_width=bin_width, metodo_mc=metodo_mc
     )
 
-    # Bins de magnitud
+    # Bins de magnitud alineados a décimas
     min_m = np.floor(mags.min() * 10) / 10
     max_m = np.ceil(mags.max() * 10) / 10
     bins = np.arange(min_m - bin_width / 2.0, max_m + 1.5 * bin_width, bin_width)
 
     counts, bin_edges = np.histogram(mags, bins=bins)
-    bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    bin_centers = np.round(0.5 * (bin_edges[:-1] + bin_edges[1:]), 2)
 
-    cum_counts = np.array([np.sum(mags >= m - bin_width / 2.0) for m in bin_centers])
+    # Cada punto azul en bin_centers[i] representa N(M >= bin_edges[i])
+    cum_counts = np.array([np.sum(mags >= edge) for edge in bin_edges[:-1]])
 
     valid_disc = counts > 0
     valid_cum = cum_counts > 0
 
-    # Rango de ajuste desde Mc = 1.5 hasta el máximo
-    m_fit = np.linspace(Mc, max_m, 100)
-    log_N_fit = a_val - b_val * m_fit
-    N_fit = 10**log_N_fit
+    # Rango de la recta desde Mc hasta el máximo
+    # Evaluamos la recta en (m - bin_width/2) para que coincida con la definición de cada punto azul
+    m_fit = np.linspace(Mc, max_m, 200)
+    log_N_fit = a_val - b_val * (m_fit - bin_width / 2.0)
+    N_fit = 10 ** log_N_fit
 
     fig, ax = plt.subplots(figsize=(8.5, 6), dpi=300)
     fig.patch.set_facecolor("white")
@@ -158,7 +165,7 @@ def graficar_gutenberg_richter(
         edgecolor="#D35400",
         lw=0.6,
         zorder=2,
-        label=r"Frecuencia Discreta ($\Delta M = 0.1$)",
+        label=rf"Frecuencia Discreta ($\Delta M = {bin_width:.1f}$)",
     )
 
     # Frecuencia acumulada observada
@@ -180,19 +187,20 @@ def graficar_gutenberg_richter(
         rf"$b = {b_val:.3f} \pm {b_std:.3f}$ ($N = {N_total:,}$)"
     )
 
-    ax.plot(m_fit, N_fit, color="#C0392B", lw=2, linestyle="-", label=label_fit, zorder=4)
+    ax.plot(m_fit, N_fit, color="#C0392B", lw=2.2, linestyle="-", label=label_fit, zorder=4)
 
-    # Línea vertical de Mc = 1.5
+    # Línea vertical de Mc
     ax.axvline(
         x=Mc,
         color="#27AE60",
         linestyle="--",
-        lw=1.5,
+        lw=1.6,
         zorder=5,
         label=rf"Magnitud de Completitud ($M_c = {Mc:.1f}$)",
     )
 
     ax.set_yscale("log")
+    ax.set_ylim(0.7, max(cum_counts) * 2.5)
     ax.set_xlabel(r"Magnitud ($M$)", fontsize=10.5, fontweight="bold", labelpad=6)
     ax.set_ylabel(
         r"Número Acumulado de Eventos $N(\geq M)$",
@@ -239,19 +247,20 @@ if __name__ == "__main__":
                     except ValueError:
                         pass
     except FileNotFoundError:
-        print(f"[Aviso] No se encontró '{archivo_txt}'. Se generarán datos de prueba para verificar.")
-        mags = np.random.exponential(scale=1/0.95, size=20000) + 1.2
+        print(f"[Aviso] No se encontró '{archivo_txt}'.")
 
     mags = np.array(mags)
 
-    # Forzado explícito a Mc = 1.5
-    a, b, mc, a_err, b_err, n_ev = graficar_gutenberg_richter(
-        magnitudes=mags,
-        Mc=1.5,
-        bin_width=0.1,
-        output_fig="figura_gutenberg_richter_mc1.5.png",
-    )
+    if len(mags) > 0:
+        # Mc=None permite que el método GFT (95%) determine automáticamente el Mc real
+        a, b, mc, a_err, b_err, n_ev = graficar_gutenberg_richter(
+            magnitudes=mags,
+            Mc=None,
+            bin_width=0.1,
+            metodo_mc="gft",
+            output_fig="figura_gutenberg_richter.png",
+        )
 
-    print(
-        f"Resultados finales: a = {a:.2f} ± {a_err:.2f} | b = {b:.3f} ± {b_err:.3f} | Mc = {mc:.1f} | N = {n_ev}"
-    )
+        print(
+            f"Resultados finales: a = {a:.2f} ± {a_err:.2f} | b = {b:.3f} ± {b_err:.3f} | Mc = {mc:.1f} | N = {n_ev:,}"
+        )
